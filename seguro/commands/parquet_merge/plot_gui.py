@@ -8,8 +8,11 @@ import re
 import pandas as pd
 import pyarrow.parquet as pq
 from nicegui import ui
+import os
 
-DATA_DIR = Path("merged")
+DATA_DIR = Path(os.getenv("DATA_DIR", "merged"))
+
+
 RECURRENCES = ["daily", "weekly", "monthly"]
 
 # Matplotlib tab10 color cycle
@@ -1113,5 +1116,15 @@ def main_page():
     add_plot()
 
 
+
+def main():
+    ui.run(
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=int(os.getenv("PORT", "8085")),
+        title="SEGuRo Parquet Plotter",
+        reload=False,
+        show=False,
+    )
+
 if __name__ in {"__main__", "__mp_main__"}:
-    ui.run(title="SEGuRo Parquet Plotter", port=8085, reload=False)
+    main()

@@ -60,6 +60,7 @@ heartbeat-monitor = "seguro.commands.heartbeat_monitor.main:main"
 sample-aggregator = "seguro.commands.sample_aggregator.main:main"
 s3_tool = "seguro.commands.s3_tool.main:main"
 parquet_merge = "seguro.commands.parquet_merge.main:main"
+plot-gui = "seguro.commands.parquet_merge.plot_gui:main"
 
 [dependency-groups]
 dev = [

@@ -545,6 +545,33 @@ services:
     - traefik.http.routers.heartbeat-monitor.tls=true
     - traefik.http.services.heartbeat-monitor.loadbalancer.server.port=9099
 
+  plot-gui:
+    build:
+      context: .
+      tags:
+      - seguro/platform
+    restart: unless-stopped
+    command: plot-gui
+    environment:
+      DATA_DIR: /data/merged
+      PORT: 8085
+    volumes:
+    - type: bind
+      source: ./merged
+      target: /data/merged
+      read_only: true
+    ports:
+    - target: 8085
+      published: 8085
+      protocol: tcp
+      mode: host
+
+    labels:
+    - traefik.enable=true
+    - traefik.http.routers.plot-gui.rule=Host(`visualizer.${DOMAIN}`)
+    - traefik.http.routers.plot-gui.service=plot-gui
+    - traefik.http.routers.plot-gui.tls=true
+    - traefik.http.services.plot-gui.loadbalancer.server.port=8085
 
 volumes:
   key_ca:
