@@ -10,7 +10,7 @@ docs/_autosummary/
 .python-version
 
 .direnv/
-
+*.log
 .env
 *.pyc
 *.egg-info/
