@@ -1,14 +1,30 @@
 # SPDX-FileCopyrightText: 2026 Henrik Hörter
 # SPDX-License-Identifier: Apache-2.0
 
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time
+import json
 from pathlib import Path
+import re
 import pandas as pd
 import pyarrow.parquet as pq
 from nicegui import ui
 
 DATA_DIR = Path("merged")
 RECURRENCES = ["daily", "weekly", "monthly"]
+
+# Matplotlib tab10 color cycle
+MATPLOTLIB_TAB10 = [
+    "#1f77b4",
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#7f7f7f",
+    "#bcbd22",
+    "#17becf",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +187,425 @@ def load_and_prepare_data(
 
 
 # ---------------------------------------------------------------------------
+# Export Helpers (CSV per device & Matplotlib-style PNG)
+# ---------------------------------------------------------------------------
+
+def _sanitize_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+
+
+def _ts_to_utc_ms(ts: datetime | pd.Timestamp) -> float:
+    t = pd.Timestamp(ts)
+    if t.tzinfo is None:
+        t = t.tz_localize("UTC")
+    else:
+        t = t.tz_convert("UTC")
+    return t.timestamp() * 1000.0
+
+
+def build_device_csv_exports(panels: list["PlotPanel"]) -> list[tuple[str, str]]:
+    """
+    Group plotted DataFrames by device (<gateway>/<device>/<point>) and return
+    [(filename, csv_text), ...] with one CSV file per device.
+    """
+    grouped: dict[str, list[pd.DataFrame]] = {}
+    timeframes: dict[str, tuple[datetime, datetime]] = {}
+
+    for panel in panels:
+        if panel.plotted_df is None or panel.plotted_df.empty or panel.plotted_device is None:
+            continue
+
+        device_key = "/".join(panel.plotted_device)
+        grouped.setdefault(device_key, []).append(panel.plotted_df)
+
+        if panel.plotted_timeframe is not None:
+            s_dt, e_dt = panel.plotted_timeframe
+            if device_key not in timeframes:
+                timeframes[device_key] = (s_dt, e_dt)
+            else:
+                prev_s, prev_e = timeframes[device_key]
+                timeframes[device_key] = (min(prev_s, s_dt), max(prev_e, e_dt))
+
+    exports: list[tuple[str, str]] = []
+    for device_key, dfs in grouped.items():
+        if len(dfs) == 1:
+            merged_df = dfs[0]
+        else:
+            # Combine multiple plots of the same device without dropping columns or timestamps
+            merged_df = dfs[0].copy()
+            for extra_df in dfs[1:]:
+                merged_df = merged_df.combine_first(extra_df)
+            merged_df = merged_df.sort_index()
+
+        safe_dev = _sanitize_filename(device_key)
+        if device_key in timeframes:
+            s_dt, e_dt = timeframes[device_key]
+            filename = f"{safe_dev}_{s_dt:%Y%m%d_%H%M%S}_to_{e_dt:%Y%m%d_%H%M%S}.csv"
+        else:
+            filename = f"{safe_dev}.csv"
+
+        csv_text = merged_df.to_csv(index_label="timestamp")
+        exports.append((filename, csv_text))
+
+    return exports
+
+
+def build_matplotlib_png_payload(panels: list["PlotPanel"]) -> list[dict]:
+    """Prepare JSON-serializable subplot payloads for the Matplotlib-style PNG renderer."""
+    subplots = []
+    for panel in panels:
+        if panel.plotted_df is None or panel.plotted_df.empty or panel.plotted_device is None:
+            continue
+        df = panel.plotted_df
+        device_label = " / ".join(panel.plotted_device)
+        if panel.plotted_timeframe is not None:
+            s_dt, e_dt = panel.plotted_timeframe
+            title = f"{panel.title_label.text}: {device_label} ({s_dt:%Y-%m-%d %H:%M} to {e_dt:%Y-%m-%d %H:%M})"
+            x_min = _ts_to_utc_ms(s_dt)
+            x_max = _ts_to_utc_ms(e_dt)
+        else:
+            title = f"{panel.title_label.text}: {device_label}"
+            x_min = _ts_to_utc_ms(df.index.min())
+            x_max = _ts_to_utc_ms(df.index.max())
+
+        x_ms = [_ts_to_utc_ms(ts) for ts in df.index]
+        series = [
+            {
+                "name": col,
+                "points": [
+                    [t_ms, None if pd.isna(val) else float(val)]
+                    for t_ms, val in zip(x_ms, df[col])
+                ],
+            }
+            for col in df.columns
+        ]
+
+        subplots.append({
+            "title": title,
+            "xMin": x_min,
+            "xMax": x_max,
+            "series": series,
+        })
+    return subplots
+
+
+def export_matplotlib_png_in_browser(subplots: list[dict], filename: str):
+    """Render subplots onto an offscreen HiDPI HTML5 canvas styled like Matplotlib and download PNG."""
+    payload_json = json.dumps(subplots)
+    filename_json = json.dumps(filename)
+    palette_json = json.dumps(MATPLOTLIB_TAB10)
+
+    js = f"""
+    (() => {{
+        const subplots = {payload_json};
+        const filename = {filename_json};
+        const colors = {palette_json};
+        if (!subplots.length) return;
+
+        const scale = 2; // HiDPI (~150-200 dpi crispness)
+        const figW = 1100;
+        const subH = 440;
+        const padTop = 20;
+        const padBottom = 15;
+        const figH = padTop + padBottom + subplots.length * subH;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = figW * scale;
+        canvas.height = figH * scale;
+        const ctx = canvas.getContext('2d');
+        ctx.scale(scale, scale);
+
+        // Pure white Matplotlib figure background
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, figW, figH);
+
+        const fontFamily = '"DejaVu Sans", Arial, Helvetica, sans-serif';
+
+        function niceNum(range, round) {{
+            const exp = Math.floor(Math.log10(range));
+            const frac = range / Math.pow(10, exp);
+            let niceFrac;
+            if (round) {{
+                if (frac < 1.5) niceFrac = 1;
+                else if (frac < 3) niceFrac = 2;
+                else if (frac < 7) niceFrac = 5;
+                else niceFrac = 10;
+            }} else {{
+                if (frac <= 1) niceFrac = 1;
+                else if (frac <= 2) niceFrac = 2;
+                else if (frac <= 5) niceFrac = 5;
+                else niceFrac = 10;
+            }}
+            return niceFrac * Math.pow(10, exp);
+        }}
+
+        function makeNumericTicks(minV, maxV, maxTicks = 6) {{
+            const span = maxV - minV;
+            if (span <= 0 || !Number.isFinite(span)) return [minV];
+            const range = niceNum(span, false);
+            const step = niceNum(range / (maxTicks - 1), true);
+            const first = Math.ceil(minV / step) * step;
+            const ticks = [];
+            for (let v = first; v <= maxV + step * 1e-9; v += step) {{
+                ticks.push(Math.abs(v) < step * 1e-12 ? 0 : v);
+            }}
+            return ticks;
+        }}
+
+        function formatNum(v) {{
+            if (Math.abs(v) >= 1e5 || (Math.abs(v) > 0 && Math.abs(v) < 1e-3)) {{
+                return v.toExponential(2);
+            }}
+            return Number(v.toPrecision(6)).toString();
+        }}
+
+        function pad2(n) {{
+            return String(n).padStart(2, '0');
+        }}
+
+        function formatUtcTick(ms, spanMs) {{
+            const d = new Date(ms);
+            const mon = pad2(d.getUTCMonth() + 1);
+            const day = pad2(d.getUTCDate());
+            const hh = pad2(d.getUTCHours());
+            const mm = pad2(d.getUTCMinutes());
+            const ss = pad2(d.getUTCSeconds());
+            if (spanMs > 4 * 86400 * 1000) {{
+                return `${{d.getUTCFullYear()}}-${{mon}}-${{day}}`;
+            }}
+            if (spanMs > 3600 * 1000) {{
+                return `${{mon}}-${{day}} ${{hh}}:${{mm}}`;
+            }}
+            return `${{hh}}:${{mm}}:${{ss}}`;
+        }}
+
+        subplots.forEach((sp, idx) => {{
+            const topY = padTop + idx * subH;
+            const margin = {{ left: 86, right: 32, top: 44, bottom: 58 }};
+            const plotX = margin.left;
+            const plotY = topY + margin.top;
+            const plotW = figW - margin.left - margin.right;
+            const plotH = subH - margin.top - margin.bottom;
+
+            let xMin = sp.xMin;
+            let xMax = sp.xMax;
+            if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) {{
+                xMin = (xMin || 0) - 1000;
+                xMax = (xMin || 0) + 2000;
+            }}
+
+            // Find Y bounds across all series
+            let yMin = Infinity;
+            let yMax = -Infinity;
+            for (const s of sp.series) {{
+                for (const pt of s.points) {{
+                    if (pt[1] !== null && Number.isFinite(pt[1])) {{
+                        if (pt[1] < yMin) yMin = pt[1];
+                        if (pt[1] > yMax) yMax = pt[1];
+                    }}
+                }}
+            }}
+            if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {{
+                yMin = 0;
+                yMax = 1;
+            }} else if (yMin === yMax) {{
+                const d = Math.abs(yMin) > 0 ? Math.abs(yMin) * 0.05 : 1;
+                yMin -= d;
+                yMax += d;
+            }} else {{
+                // Classic Matplotlib 5% vertical margin
+                const pad = (yMax - yMin) * 0.05;
+                yMin -= pad;
+                yMax += pad;
+            }}
+
+            const xToPx = (x) => plotX + ((x - xMin) / (xMax - xMin)) * plotW;
+            const yToPx = (y) => plotY + plotH - ((y - yMin) / (yMax - yMin)) * plotH;
+
+            // Axes interior background
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(plotX, plotY, plotW, plotH);
+
+            // Gridlines (Matplotlib style subtle solid gray)
+            const yTicks = makeNumericTicks(yMin, yMax, 6);
+            const numXTicks = 6;
+            const xTicks = [];
+            for (let i = 0; i <= numXTicks; i++) {{
+                xTicks.push(xMin + ((xMax - xMin) * i) / numXTicks);
+            }}
+
+            ctx.strokeStyle = '#d3d3d3';
+            ctx.lineWidth = 0.8;
+            for (const yt of yTicks) {{
+                const py = Math.round(yToPx(yt)) + 0.5;
+                ctx.beginPath();
+                ctx.moveTo(plotX, py);
+                ctx.lineTo(plotX + plotW, py);
+                ctx.stroke();
+            }}
+            for (const xt of xTicks) {{
+                const px = Math.round(xToPx(xt)) + 0.5;
+                ctx.beginPath();
+                ctx.moveTo(px, plotY);
+                ctx.lineTo(px, plotY + plotH);
+                ctx.stroke();
+            }}
+
+            // Plot series clipped inside axes box
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(plotX, plotY, plotW, plotH);
+            ctx.clip();
+
+            sp.series.forEach((s, sIdx) => {{
+                ctx.strokeStyle = colors[sIdx % colors.length];
+                ctx.lineWidth = 1.5;
+                ctx.lineJoin = 'round';
+                ctx.beginPath();
+                let penDown = false;
+                for (const pt of s.points) {{
+                    const xv = pt[0];
+                    const yv = pt[1];
+                    if (yv === null || !Number.isFinite(yv)) {{
+                        penDown = false;
+                        continue;
+                    }}
+                    const px = xToPx(xv);
+                    const py = yToPx(yv);
+                    if (!penDown) {{
+                        ctx.moveTo(px, py);
+                        penDown = true;
+                    }} else {{
+                        ctx.lineTo(px, py);
+                    }}
+                }}
+                ctx.stroke();
+            }});
+            ctx.restore();
+
+            // 4-sided Matplotlib black spines
+            ctx.strokeStyle = '#000000';
+            ctx.lineWidth = 1.0;
+            ctx.strokeRect(plotX + 0.5, plotY + 0.5, plotW, plotH);
+
+            // Ticks & tick labels
+            ctx.fillStyle = '#000000';
+            ctx.font = `11px ${{fontFamily}}`;
+
+            // Y ticks (outward)
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'middle';
+            for (const yt of yTicks) {{
+                const py = yToPx(yt);
+                if (py < plotY - 1 || py > plotY + plotH + 1) continue;
+                ctx.beginPath();
+                ctx.moveTo(plotX - 5, py);
+                ctx.lineTo(plotX, py);
+                ctx.stroke();
+                ctx.fillText(formatNum(yt), plotX - 8, py);
+            }}
+
+            // X ticks (outward)
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            const spanMs = xMax - xMin;
+            for (let i = 0; i < xTicks.length; i++) {{
+                const xt = xTicks[i];
+                const px = xToPx(xt);
+                ctx.beginPath();
+                ctx.moveTo(px, plotY + plotH);
+                ctx.lineTo(px, plotY + plotH + 5);
+                ctx.stroke();
+                ctx.fillText(formatUtcTick(xt, spanMs), px, plotY + plotH + 8);
+            }}
+
+            // Title (centered above axes)
+            ctx.fillStyle = '#000000';
+            ctx.font = `13px ${{fontFamily}}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(sp.title, plotX + plotW / 2, plotY - 10);
+
+            // Axis labels
+            ctx.font = `11.5px ${{fontFamily}}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            ctx.fillText('Timestamp (UTC)', plotX + plotW / 2, plotY + plotH + 28);
+
+            ctx.save();
+            ctx.translate(22, plotY + plotH / 2);
+            ctx.rotate(-Math.PI / 2);
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            ctx.fillText('Value', 0, 0);
+            ctx.restore();
+
+            // Framed Matplotlib-style legend in upper-right
+            if (sp.series.length > 0) {{
+                ctx.font = `10.5px ${{fontFamily}}`;
+                const rowH = 18;
+                const swatchW = 20;
+                const padX = 10;
+                const padY = 7;
+                const maxCols = sp.series.length > 8 ? 2 : 1;
+                const rowsPerCol = Math.ceil(sp.series.length / maxCols);
+                const colWidths = new Array(maxCols).fill(0);
+
+                sp.series.forEach((s, sIdx) => {{
+                    const colIdx = Math.floor(sIdx / rowsPerCol);
+                    const w = swatchW + 6 + ctx.measureText(s.name).width;
+                    if (w > colWidths[colIdx]) colWidths[colIdx] = w;
+                }});
+
+                const legW = padX * 2 + colWidths.reduce((a, b) => a + b, 0) + (maxCols - 1) * 14;
+                const legH = padY * 2 + rowsPerCol * rowH;
+                const legX = plotX + plotW - legW - 10;
+                const legY = plotY + 10;
+
+                ctx.save();
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+                ctx.strokeStyle = '#cccccc';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.roundRect(legX, legY, legW, legH, 4);
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.textAlign = 'left';
+                ctx.textBaseline = 'middle';
+                sp.series.forEach((s, sIdx) => {{
+                    const colIdx = Math.floor(sIdx / rowsPerCol);
+                    const rowIdx = sIdx % rowsPerCol;
+                    let xOffset = legX + padX;
+                    for (let c = 0; c < colIdx; c++) xOffset += colWidths[c] + 14;
+                    const yMid = legY + padY + rowIdx * rowH + rowH / 2;
+
+                    ctx.strokeStyle = colors[sIdx % colors.length];
+                    ctx.lineWidth = 1.8;
+                    ctx.beginPath();
+                    ctx.moveTo(xOffset, yMid);
+                    ctx.lineTo(xOffset + swatchW, yMid);
+                    ctx.stroke();
+
+                    ctx.fillStyle = '#000000';
+                    ctx.fillText(s.name, xOffset + swatchW + 6, yMid);
+                }});
+                ctx.restore();
+            }}
+        }});
+
+        const link = document.createElement('a');
+        link.href = canvas.toDataURL('image/png');
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+    }})();
+    """
+    ui.run_javascript(js)
+
+
+# ---------------------------------------------------------------------------
 # Plot Panel Component
 # ---------------------------------------------------------------------------
 
@@ -190,6 +625,9 @@ class PlotPanel:
         self._on_remove = on_remove
         self._suppress_sync = False
         self.has_plotted = False
+        self.plotted_df: pd.DataFrame | None = None
+        self.plotted_device: tuple[str, str, str] | None = None
+        self.plotted_timeframe: tuple[datetime, datetime] | None = None
 
         tree = self._get_tree()
         gateways = sorted(tree.keys())
@@ -205,18 +643,29 @@ class PlotPanel:
         init_sel_sigs = init_sigs[:2] if len(init_sigs) >= 2 else init_sigs
 
         with ui.card().classes("w-full p-4 shadow-md") as self.card:
-            # Header row: Plot title + sync badge + Remove button
+            # Header row: Plot title + sync badge + per-panel export + Remove button
             with ui.row().classes("w-full items-center justify-between"):
                 with ui.row().classes("items-center gap-2"):
                     self.title_label = ui.label("Plot 1").classes("text-lg font-bold")
                     self.sync_badge = ui.label("").classes("text-xs text-blue-600 font-medium")
 
-                self.remove_btn = ui.button(
-                    "Remove",
-                    icon="delete",
-                    color="negative",
-                    on_click=lambda: self._on_remove(self),
-                ).props("flat dense")
+                with ui.row().classes("items-center gap-1"):
+                    self.csv_btn = ui.button(
+                        "CSV",
+                        icon="download",
+                        on_click=self.export_single_csv,
+                    ).props("flat dense")
+                    self.png_btn = ui.button(
+                        "PNG",
+                        icon="image",
+                        on_click=self.export_single_png,
+                    ).props("flat dense")
+                    self.remove_btn = ui.button(
+                        "Remove",
+                        icon="delete",
+                        color="negative",
+                        on_click=lambda: self._on_remove(self),
+                    ).props("flat dense")
 
             # Row 1 — Device hierarchy selectors
             with ui.row().classes("w-full items-end gap-4 flex-wrap"):
@@ -428,6 +877,23 @@ class PlotPanel:
         else:
             self.sync_badge.set_text("(Synced to Plot 1)")
 
+    def export_single_csv(self):
+        exports = build_device_csv_exports([self])
+        if not exports:
+            ui.notify("Plot data first before exporting CSV.", color="warning")
+            return
+        filename, csv_text = exports[0]
+        ui.download.content(csv_text, filename=filename, media_type="text/csv")
+
+    def export_single_png(self):
+        subplots = build_matplotlib_png_payload([self])
+        if not subplots:
+            ui.notify("Plot data first before saving PNG.", color="warning")
+            return
+        dev_slug = _sanitize_filename("_".join(self.plotted_device)) if self.plotted_device else "plot"
+        filename = f"{dev_slug}_{datetime.now():%Y%m%d_%H%M%S}.png"
+        export_matplotlib_png_in_browser(subplots, filename)
+
     def update_plot(self, silent: bool = False):
         try:
             start_dt, end_dt = parse_datetime_bounds(
@@ -450,6 +916,7 @@ class PlotPanel:
         rec = self.recurrence_select.value or "daily"
         files = find_parquet_files(pp, rec, start_dt, end_dt)
         if not files:
+            self.plotted_df = None
             self.chart.options["series"] = []
             self.chart.options["title"]["text"] = (
                 f"{self.title_label.text}: No files in range ({start_dt:%Y-%m-%d %H:%M} → {end_dt:%Y-%m-%d %H:%M})"
@@ -470,6 +937,7 @@ class PlotPanel:
 
         df = load_and_prepare_data(files, self.signal_select.value, start_dt, end_dt)
         if df.empty:
+            self.plotted_df = None
             self.chart.options["series"] = []
             self.chart.options["title"]["text"] = (
                 f"{self.title_label.text}: No samples in timeframe"
@@ -510,7 +978,16 @@ class PlotPanel:
         }
         self.chart.options["series"] = series
         self.chart.update()
+
         self.has_plotted = True
+        self.plotted_df = df
+        self.plotted_device = (
+            str(self.gateway_select.value),
+            str(self.device_select.value),
+            str(self.point_select.value),
+        )
+        self.plotted_timeframe = (start_dt, end_dt)
+
         self.status_label.set_text(
             f"Loaded {len(df):,} points from {len(files)} file(s) · {device_label} · {rec}"
         )
@@ -577,6 +1054,23 @@ def main_page():
         for panel in panels:
             panel.update_plot()
 
+    def export_all_csv():
+        exports = build_device_csv_exports(panels)
+        if not exports:
+            ui.notify("No plotted data to export. Plot at least one device first.", color="warning")
+            return
+        for filename, csv_text in exports:
+            ui.download.content(csv_text, filename=filename, media_type="text/csv")
+        ui.notify(f"Exported {len(exports)} CSV file(s) (one per device).", color="positive")
+
+    def export_all_png():
+        subplots = build_matplotlib_png_payload(panels)
+        if not subplots:
+            ui.notify("No plotted data to save. Plot at least one device first.", color="warning")
+            return
+        filename = f"seguro_plots_{datetime.now():%Y%m%d_%H%M%S}.png"
+        export_matplotlib_png_in_browser(subplots, filename)
+
     def refresh_devices():
         tree_state["tree"] = discover_tree(DATA_DIR)
         for panel in panels:
@@ -597,6 +1091,8 @@ def main_page():
                     "bg-blue-600 text-white"
                 )
                 ui.button("Plot All", icon="play_arrow", on_click=plot_all).props("outline")
+                ui.button("Export CSV", icon="download", on_click=export_all_csv).props("outline")
+                ui.button("Save PNG", icon="image", on_click=export_all_png).props("outline")
                 ui.button("Refresh Devices", icon="refresh", on_click=refresh_devices).props("flat")
 
             with ui.row().classes("items-center gap-6 flex-wrap"):
