@@ -4,6 +4,9 @@ import argparse
 import pandas as pd
 import logging
 from pathlib import Path
+import pyarrow.parquet as pq
+import pyarrow as pa
+import io
 
 from seguro.common import store
 from seguro.common import config
@@ -232,6 +235,41 @@ def list_elements(s: store.Client, args) -> list:
         element_names.append(element_in_dir)
     return element_names
 
+def cat_file(client: store.Client, args):
+    tempfile = "_tmp"
+
+    try:
+        client.get_file(filename=tempfile, file=args.path)
+
+        if args.path.endswith(".parquet"):
+            parquet_file = pq.ParquetFile(tempfile)
+            total_rows = parquet_file.metadata.num_rows
+
+            if total_rows == 0:
+                print("(Empty parquet file)")
+                return
+
+            max_rows = 50
+            first_batch = next(parquet_file.iter_batches(batch_size=max_rows))
+            df = first_batch.to_pandas()
+
+            if isinstance(df.index, pd.DatetimeIndex) or df.index.name == "__index_level_0__":
+                df = df.rename_axis("timestamp").reset_index()
+
+            if "timestamp" in df.columns and df["timestamp"].dtype.kind in ("i", "f"):
+                df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+
+            print(df.to_string(index=False))
+
+            if total_rows > max_rows:
+                print(f"\n... truncated (showing first {max_rows} of {total_rows} rows) ...")
+        else:
+            with open(tempfile, "r", encoding="utf-8", errors="replace") as f:
+                print(f.read(), end="")
+    finally:
+        if Path(tempfile).exists:
+            Path(tempfile).unlink()
+
 
 def main():
     parser = argparse.ArgumentParser(prog="s3_tool", description="Tool to interact with S3 storage")
@@ -404,6 +442,15 @@ def main():
     )
 
     get_frame_parser.set_defaults(func=get_frame)
+
+    cat_parser = subparsers.add_parser("cat", help="Print content of remote file")
+    cat_parser.add_argument(
+        "-p",
+        "--path",
+        type=str,
+        help="Path of remote file to be printed",
+    )
+    cat_parser.set_defaults(func=cat_file)
 
     args = parser.parse_args()
 
