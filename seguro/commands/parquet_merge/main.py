@@ -30,6 +30,7 @@ SAMPLE_K = 4
 MAX_SAMPLES_PER_FILE = 250
 rng = np.random.default_rng()
 
+
 @dataclass
 class TableGapStats:
     first_ts_ns: int | None
@@ -37,6 +38,7 @@ class TableGapStats:
     downtime_ns: int = 0
     gap_count: int = 0
     longest_outage_ns: int = 0
+
 
 @dataclass
 class UptimeReport:
@@ -65,7 +67,9 @@ def resolve_timeframe(start_input: str, end_or_duration) -> tuple[datetime, date
     return start_dt, end_dt
 
 
-def fetch_candidates(start_dt: datetime, end_dt: datetime, path: str, client: Client = None) -> list[str]:  # generalized fetch candidates function
+def fetch_candidates(
+    start_dt: datetime, end_dt: datetime, path: str, client: Client | None = None
+) -> list[str]:  # generalized fetch candidates function
     """
     fetch candidate object keys from store within [start_dt, end_dt] bounds
     stops requesting additional pages as soon as an object key exceeds end_dt
@@ -76,9 +80,8 @@ def fetch_candidates(start_dt: datetime, end_dt: datetime, path: str, client: Cl
     else:
         remotepath = path + "/"
 
-
     # REMOTE CASE
-    if path.startswith("s3:"):
+    if client is not None:
         remotepath = remotepath.removeprefix("s3:")
         start_after_key = f"{REMOTE_FOLDER + remotepath}{(start_dt - timedelta(seconds=1)).isoformat()}.parquet"
         end_key = f"{REMOTE_FOLDER + remotepath}{end_dt.isoformat()}.parquet"
@@ -130,41 +133,43 @@ def parse_duration(value: str) -> timedelta:
             total += timedelta(seconds=amount)
     return total
 
-def stream_remote_tables(client: Client, sorted_candidates: list[str], max_workers: int = 32) -> Iterator[tuple[int, str, pa.Table]]:
 
-    tables = [None] * len(sorted_candidates)
-    filename_dates: list[datetime | None] = [None] * len(sorted_candidates)
+def stream_remote_tables(
+    client: Client, sorted_candidates: list[str], max_workers: int = 32
+) -> Iterator[tuple[int, str, pa.Table]]:
 
     def _download_and_parse(idx: int, candidate: str):
-            # Fetch directly into bytes buffer
-            # work with http response object to avoid disk I/O
-            response = client.client.get_object(client.bucket, candidate)
+        # Fetch directly into bytes buffer
+        # work with http response object to avoid disk I/O
+        response = client.client.get_object(client.bucket, candidate)
 
-            try:
-                data_bytes = response.read()
-            finally:
-                response.close()
-                response.release_conn()
+        try:
+            data_bytes = response.read()
+        finally:
+            response.close()
+            response.release_conn()
 
-            table = pq.read_table(io.BytesIO(data_bytes))
+        table = pq.read_table(io.BytesIO(data_bytes))
 
-            return idx, candidate, table
+        return idx, candidate, table
 
     # Parallel download & sort file to correct position
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(_download_and_parse, idx, candidate) for idx, candidate in enumerate(sorted_candidates)]
+        futures = [
+            executor.submit(_download_and_parse, idx, candidate) for idx, candidate in enumerate(sorted_candidates)
+        ]
         for future in as_completed(futures):
             idx, candidate, table = future.result()
             yield idx, candidate, table
 
-def stream_local_tables(sorted_paths: list[str | Path]) -> Iterator[tuple[int, str, pa.Table]]:
+
+def stream_local_tables(sorted_paths: list[str]) -> Iterator[tuple[int, str, pa.Table]]:
     for idx, path in enumerate(sorted_paths):
         yield idx, str(path), pq.read_table(path)
 
 
-
 # extract ns timestamp and calculates diff between them
-def _extract_diffs_from_table(table: pa.Table, candidate:str) -> tuple[np.ndarray, np.ndarray]:
+def _extract_diffs_from_table(table: pa.Table, candidate: str) -> tuple[np.ndarray, np.ndarray]:
 
     index_cols = (table.schema.pandas_metadata or {}).get("index_columns", [])
     index_col = next((c for c in index_cols if isinstance(c, str) and c in table.column_names), None)
@@ -186,7 +191,6 @@ def _extract_diffs_from_table(table: pa.Table, candidate:str) -> tuple[np.ndarra
     if len(diffs_ns) > 0 and np.any(diffs_ns < 0):
         logging.warning(f"Timestamps in '{Path(candidate).stem}' are not monotonically increasing.")
 
-
     return ts_ns, diffs_ns
 
 
@@ -197,14 +201,9 @@ def _sample_diffs(diffs_ns: np.ndarray) -> np.ndarray:
         return diffs_ns[sample_idx]
     return diffs_ns
 
+
 # Validate single tables sample intervals against global threshold
-def _validate_sample_gaps(
-        table: pa.Table,
-        candidate: str,
-        median_ns: float,
-        upper_ns: float,
-        lower_ns: float
-):
+def _validate_sample_gaps(table: pa.Table, candidate: str, median_ns: float, upper_ns: float, lower_ns: float):
     ts_ns, diffs_ns = _extract_diffs_from_table(table, candidate)
     candidate_stem = Path(candidate).stem
 
@@ -215,7 +214,6 @@ def _validate_sample_gaps(
         logging.warning(f"Not enough sample points in '{candidate_stem}' to evaluate timesteps.")
         return TableGapStats(int(ts_ns[0]), int(ts_ns[0]))
 
-
     expected = pd.Timedelta(median_ns, unit="ns")
     gap_positions = np.flatnonzero(diffs_ns > upper_ns)
     short_positions = np.flatnonzero((diffs_ns <= 0) | (diffs_ns < lower_ns))
@@ -223,11 +221,12 @@ def _validate_sample_gaps(
     longest_outage_ns = 0
 
     if len(gap_positions) > 0 or len(short_positions) > 0:
-        timestamps = pd.to_datetime(ts_ns, unit='ns')
+        timestamps = pd.to_datetime(ts_ns, unit="ns")
 
         for pos in gap_positions:
             logging.warning(
-                f"Sample gap detected in '{candidate_stem}' between '{timestamps[pos]}' and '{timestamps[pos + 1]}': "
+                f"Sample gap detected in '{candidate_stem}' between '{timestamps[int(pos)]}' "
+                f"and '{timestamps[int(pos + 1)]}': "
                 f"Difference is {pd.Timedelta(int(diffs_ns[pos]), unit='ns').round('s')} "
                 f"(Expected ~{expected.round('s')}, Threshold: {pd.Timedelta(int(upper_ns), unit='ns').round('s')})"
             )
@@ -237,7 +236,8 @@ def _validate_sample_gaps(
 
         for pos in short_positions:
             logging.warning(
-                f"Too short sample interval in '{candidate_stem}' between '{timestamps[pos]}' and '{timestamps[pos + 1]}': "
+                f"Too short sample interval in '{candidate_stem}' between '{timestamps[int(pos)]}' "
+                f"and '{timestamps[int(pos + 1)]}': "
                 f"Difference is {pd.Timedelta(int(diffs_ns[pos]), unit='ns').round('s')} "
                 f"(Expected ~{expected.round('s')}, Threshold: {pd.Timedelta(int(lower_ns), unit='ns').round('s')})"
             )
@@ -247,18 +247,17 @@ def _validate_sample_gaps(
 
 # calculate global MAD across all files, validate sample gaps and return ordered and parsed filename_dates and tables
 def process_parquet_stream(
-        table_stream: Iterable[tuple[int, str, pa.Table]],
-        total_files: int,
-        sample_k: float,
-        start_dt: datetime,
-        end_dt: datetime
-        ) -> tuple[list[pa.Table], list[datetime], UptimeReport]:
+    table_stream: Iterable[tuple[int, str, pa.Table]],
+    total_files: int,
+    sample_k: float,
+    start_dt: datetime,
+    end_dt: datetime,
+) -> tuple[list[pa.Table], list[datetime | None], UptimeReport]:
 
     tables: list[pa.Table] = [None] * total_files
     names: list[str] = [""] * total_files
-    filename_dates: list[datetime] = [None] * total_files
-    sampled_diffs_list: list[np.ndarray] = [None] * total_files
-
+    filename_dates: list[datetime | None] = [None] * total_files
+    sampled_diffs_list: list[np.ndarray | None] = [None] * total_files
 
     for idx, name, table in table_stream:
         tables[idx] = table
@@ -290,7 +289,6 @@ def process_parquet_stream(
         upper_ns = median_ns + sample_k * mad_ns
         lower_ns = median_ns - sample_k * mad_ns
 
-
         # TODO free global_sample_ns
         del global_sample_ns
 
@@ -308,7 +306,7 @@ def process_parquet_stream(
             gap_count += stats.gap_count
             longest_outage_ns = max(longest_outage_ns, stats.longest_outage_ns)
 
-            if prev_last_ts_ns is not None:
+            if prev_last_ts_ns is not None and prev_name is not None:
                 inter_diff_ns = stats.first_ts_ns - prev_last_ts_ns
                 expected_td = pd.Timedelta(int(median_ns), unit="ns")
                 if inter_diff_ns > upper_ns:
@@ -317,15 +315,19 @@ def process_parquet_stream(
                     gap_count += 1
                     longest_outage_ns = max(longest_outage_ns, downtime_ns)
                     logging.warning(
-                        f"Inbetween file time gap detected between '{Path(prev_name).stem}' and '{Path(name).stem}': "
+                        f"Inbetween file time gap detected between '{Path(prev_name).stem}'"
+                        f"and '{Path(name).stem}': "
                         f"Difference is {pd.Timedelta(inter_diff_ns, unit='ns').round('s')} "
-                        f"(Expected ~{expected_td.round('s')}, Threshold: {pd.Timedelta(int(upper_ns), unit='ns').round('s')})"
+                        f"(Expected ~{expected_td.round('s')}, "
+                        f"Threshold: {pd.Timedelta(int(upper_ns), unit='ns').round('s')})"
                     )
                 elif inter_diff_ns <= 0 or inter_diff_ns < lower_ns:
                     logging.warning(
-                        f"Too short / overlapping inter-file interval between '{Path(prev_name).stem}' and '{Path(name).stem}': "
+                        f"Too short / overlapping inter-file interval between '{Path(prev_name).stem}' "
+                        f"and '{Path(name).stem}': "
                         f"Difference is {pd.Timedelta(inter_diff_ns, unit='ns').round('s')} "
-                        f"(Expected ~{expected_td.round('s')}, Threshold: {pd.Timedelta(int(lower_ns), unit='ns').round('s')})"
+                        f"(Expected ~{expected_td.round('s')}, "
+                        f"Threshold: {pd.Timedelta(int(lower_ns), unit='ns').round('s')})"
                     )
             prev_last_ts_ns = stats.last_ts_ns
             prev_name = name
@@ -334,7 +336,7 @@ def process_parquet_stream(
     start_ns = int(pd.Timestamp(start_dt).value)
     end_ns = int(pd.Timestamp(end_dt).value)
 
-    if global_first_ts_ns is None or not valid_samples:
+    if global_first_ts_ns is None or prev_last_ts_ns is None or not valid_samples:
         total_downtime_ns = max(0, end_ns - start_ns)
         gap_count = 1
         longest_outage_ns = total_downtime_ns
@@ -349,7 +351,8 @@ def process_parquet_stream(
             gap_count += 1
             longest_outage_ns = max(longest_outage_ns, downtime_ns)
             logging.warning(
-                f"Time gap detected between start date '{start_dt}' and first sample '{pd.Timestamp(global_first_ts_ns, unit='ns', tz='UTC').round('s')}': "
+                f"Time gap detected between start date '{start_dt}' "
+                f"and first sample '{pd.Timestamp(global_first_ts_ns, unit='ns', tz='UTC').round('s')}': "
                 f"Difference is {pd.Timedelta(start_diff_ns, unit='ns').round('s')} "
                 f"(Expected ~{expected_td.round('s')}, Threshold: {upper_td.round('s')})"
             )
@@ -360,13 +363,14 @@ def process_parquet_stream(
             gap_count += 1
             longest_outage_ns = max(longest_outage_ns, downtime_ns)
             logging.warning(
-                f"Time gap detected between last sample '{pd.Timestamp(prev_last_ts_ns, unit='ns', tz='UTC').round('s')}' and end date '{end_dt}': "
+                f"Time gap detected between last sample "
+                f"'{pd.Timestamp(prev_last_ts_ns, unit='ns', tz='UTC').round('s')}' and end date '{end_dt}': "
                 f"Difference is {pd.Timedelta(end_diff_ns, unit='ns').round('s')} "
                 f"(Expected ~{expected_td.round('s')}, Threshold: {upper_td.round('s')})"
             )
 
     total_duration = end_dt - start_dt
-    total_downtime = pd.Timedelta(total_downtime_ns, unit="ns").round('s').to_pytimedelta()
+    total_downtime = pd.Timedelta(total_downtime_ns, unit="ns").round("s").to_pytimedelta()
     uptime_duration = max(timedelta(), total_duration - total_downtime)
     uptime_pct = max(0.0, min(100.0, (uptime_duration / total_duration) * 100))
 
@@ -376,11 +380,10 @@ def process_parquet_stream(
         uptime_pct=uptime_pct,
         total_downtime=total_downtime,
         gap_count=gap_count,
-        longest_outage=pd.Timedelta(longest_outage_ns, unit="ns").round('s').to_pytimedelta(),
+        longest_outage=pd.Timedelta(longest_outage_ns, unit="ns").round("s").to_pytimedelta(),
     )
 
     return tables, filename_dates, uptime_report
-
 
 
 def merge(data: zip, output_path: str, recurrence: str):
@@ -414,7 +417,7 @@ def merge(data: zip, output_path: str, recurrence: str):
         daily_tables = [table for _, table in group]
 
         if "daily" in recurrence:
-            dir = output_path + f"daily/"
+            dir = output_path + "daily/"
             Path(dir).mkdir(parents=True, exist_ok=True)
             path = dir + f"{current_date}.parquet"
             concat_and_save(daily_tables, path)
@@ -465,19 +468,20 @@ def parquet_merger(args):
         sorted_candidates = fetch_candidates(start_dt, end_dt, args.path)
         stream = stream_local_tables(sorted_candidates)
 
-    tables, filename_dates, uptime_report = process_parquet_stream(stream, total_files=len(sorted_candidates), sample_k=SAMPLE_K, start_dt=start_dt, end_dt=end_dt)
-
+    tables, filename_dates, uptime_report = process_parquet_stream(
+        stream, total_files=len(sorted_candidates), sample_k=SAMPLE_K, start_dt=start_dt, end_dt=end_dt
+    )
 
     report = (
-            f"\n--- Uptime Report ---\n"
-            f"Total Window:    {uptime_report.total_duration}\n"
-            f"Total Uptime:    {uptime_report.uptime_duration} ({uptime_report.uptime_pct:.2f}%)\n"
-            f"Total Downtime:  {uptime_report.total_downtime}\n"
-            f"Outage Count:    {uptime_report.gap_count}\n"
-            f"Longest Outage:  {uptime_report.longest_outage}\n"
-            f"---------------------"
-            f"\nTotal number of merged files: {len(sorted_candidates)}"
-        )
+        f"\n--- Uptime Report ---\n"
+        f"Total Window:    {uptime_report.total_duration}\n"
+        f"Total Uptime:    {uptime_report.uptime_duration} ({uptime_report.uptime_pct:.2f}%)\n"
+        f"Total Downtime:  {uptime_report.total_downtime}\n"
+        f"Outage Count:    {uptime_report.gap_count}\n"
+        f"Longest Outage:  {uptime_report.longest_outage}\n"
+        f"---------------------"
+        f"\nTotal number of merged files: {len(sorted_candidates)}"
+    )
     logging.info(report)
 
     data = zip(filename_dates, tables)
@@ -511,7 +515,8 @@ def main():
         "--path",
         default="demo-data",
         type=str,
-        help="Path to merge sample data from. String in format s3:<location-id>/<device_id>/<point_id>, for local merge provide path to directory where daily files are stored",
+        help="Path to merge sample data from. String in format s3:<location-id>/<device_id>/<point_id>, "
+        "for local merge provide path to directory where daily files are stored",
     )
 
     parser.add_argument(
@@ -541,14 +546,10 @@ def main():
 
     args = parser.parse_args()
 
-
     logging.basicConfig(
-       level=logging.DEBUG if config.DEBUG else logging.INFO,
+        level=logging.DEBUG if config.DEBUG else logging.INFO,
         format="%(levelname)s %(name)s %(message)s",
-        handlers=[
-            logging.FileHandler(args.logfile, mode='w'),
-            logging.StreamHandler()
-        ]
+        handlers=[logging.FileHandler(args.logfile, mode="w"), logging.StreamHandler()],
     )
 
     if not args.output.endswith("/"):
